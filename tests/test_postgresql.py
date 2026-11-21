@@ -671,6 +671,16 @@ class TestPostgresql(BaseTestPostgresql):
         self.assertEqual(self.p.is_running(), mock_postmaster2)
         self.assertEqual(self.p._postmaster_proc, mock_postmaster2)
 
+        # Only the cached postmaster is checked, postmaster.pid isn't read
+        mock_frompidfile.reset_mock()
+        self.assertEqual(self.p.is_running(read_pidfile=False), mock_postmaster2)
+        mock_postmaster2.is_running.return_value = False
+        self.assertIsNone(self.p.is_running(read_pidfile=False))
+        self.assertEqual(self.p._postmaster_proc, mock_postmaster2)
+        self.p._postmaster_proc = None
+        self.assertIsNone(self.p.is_running(read_pidfile=False))
+        mock_frompidfile.assert_not_called()
+
     @patch('shlex.split', Mock(side_effect=OSError))
     def test_call_nowait(self):
         self.p.set_role(PostgresqlRole.REPLICA)

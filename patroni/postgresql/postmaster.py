@@ -7,8 +7,10 @@ import signal
 import subprocess
 import sys
 
+from contextlib import suppress
 from multiprocessing.connection import Connection
-from typing import Dict, List, Optional
+from threading import Lock
+from typing import cast, Dict, List, Optional, Set
 
 import psutil
 
@@ -32,15 +34,64 @@ STOP_SIGNALS = {
 }
 
 
+_launch_lock = Lock()  # never held while blocking, see PostmasterProcess.start() and fence_launches()
+_launches_fenced = False
+_launching: Set[int] = set()  # pids of pg_ctl_start() processes that are allowed to start postgres
+_last_launched: Optional['PostmasterProcess'] = None
+
+
+def _kill_launch(pid: int) -> None:
+    """Kill a :func:`pg_ctl_start` process and the postmaster that it might have started.
+
+    :func:`pg_ctl_start` calls :func:`os.setsid`, therefore the postmaster belongs to the process group that it leads.
+    The process is killed before the group, because otherwise it could still start the postmaster in between. Children
+    of the postmaster leave the group, but exit when the postmaster dies. The group isn't killed on Windows.
+
+    :param pid: pid of the :func:`pg_ctl_start` process.
+    """
+    with suppress(Exception):
+        os.kill(pid, getattr(signal, 'SIGKILL', signal.SIGTERM))
+    if os.name != 'nt':
+        with suppress(Exception):
+            os.killpg(pid, signal.SIGKILL)
+
+
+def fence_launches() -> Optional['PostmasterProcess']:
+    """Make sure that postgres started by this process can't come up anymore, not even after this process exits.
+
+    From now on :func:`PostmasterProcess.start` doesn't allow :func:`pg_ctl_start` to start postgres, and those that
+    were allowed but didn't return the postmaster yet are killed with :func:`_kill_launch`. Otherwise, postgres could
+    start after this process exits, also if ``postmaster.pid`` doesn't exist.
+
+    .. note::
+        Called by the SIGTERM guard thread of the daemon right before it exits.
+
+    :returns: the postmaster that the last finished start returned, if it is still running. ``postmaster.pid`` might
+              not exist yet.
+    """
+    global _launches_fenced
+    with _launch_lock:
+        _launches_fenced = True
+        for pid in _launching:
+            _kill_launch(pid)
+        postmaster = _last_launched
+    return postmaster if postmaster and postmaster.is_running() else None
+
+
 def pg_ctl_start(conn: Connection, cmdline: List[str], env: Dict[str, str]) -> None:
     if os.name != 'nt':
         os.setsid()
     try:
-        postmaster = subprocess.Popen(cmdline, close_fds=True, env=env)
-        conn.send(postmaster.pid)
-    except Exception:
-        logger.exception('Failed to execute %s', cmdline)
-        conn.send(None)
+        allowed = conn.recv()  # see PostmasterProcess.start()
+    except Exception:  # the parent closed the connection or died
+        allowed = False
+    if allowed:
+        try:
+            postmaster = subprocess.Popen(cmdline, close_fds=True, env=env)
+            conn.send(postmaster.pid)
+        except Exception:
+            logger.exception('Failed to execute %s', cmdline)
+            conn.send(None)
     conn.close()
 
 
@@ -178,8 +229,10 @@ class PostmasterProcess(psutil.Process):
         except psutil.NoSuchProcess:
             return None
 
-    def signal_kill(self) -> bool:
+    def signal_kill(self, timeout: Optional[float] = None) -> bool:
         """to suspend and kill postmaster and all children
+
+        :param timeout: seconds to wait for the killed processes to exit, ``None`` waits until they do.
 
         :returns True if postmaster and children are killed, False if error
         """
@@ -211,7 +264,7 @@ class PostmasterProcess(psutil.Process):
                 child.kill()
             except psutil.Error:
                 pass
-        psutil.wait_procs(children + [self])
+        psutil.wait_procs(children + [self], timeout)
         return True
 
     def signal_stop(self, mode: str, pg_ctl: str = 'pg_ctl') -> Optional[bool]:
@@ -297,6 +350,7 @@ class PostmasterProcess(psutil.Process):
 
     @staticmethod
     def start(pgcommand: str, data_dir: str, conf: str, options: List[str]) -> Optional['PostmasterProcess']:
+        global _last_launched
         # Unfortunately `pg_ctl start` does not return postmaster pid to us. Without this information
         # it is hard to know the current state of postgres startup, so we had to reimplement pg_ctl start
         # in python. It will start postgres, wait for port to be open and wait until postgres will start
@@ -332,22 +386,40 @@ class PostmasterProcess(psutil.Process):
         cmdline = [pgcommand, '-D', data_dir, '--config-file={}'.format(conf)] + options
         logger.debug("Starting postgres: %s", " ".join(cmdline))
         ctx = multiprocessing.get_context('spawn')
-        parent_conn, child_conn = ctx.Pipe(False)
+        parent_conn, child_conn = ctx.Pipe()
         proc = ctx.Process(target=pg_ctl_start, args=(child_conn, cmdline, env))
         proc.start()
         # Our copy of the child end must be closed, otherwise recv() would block forever if the child process
         # dies before sending the pid, e.g. when it can't chdir to the current working directory.
         child_conn.close()
+        # pg_ctl_start() waits until we allow it to start postgres. From then on, until we know the result,
+        # fence_launches() could kill it by pid, therefore it must not be reaped before.
+        helper = cast(int, proc.pid)
+        with _launch_lock:
+            allowed = not _launches_fenced
+            if allowed:
+                _launching.add(helper)
+        pid = postmaster = None
         try:
-            pid = parent_conn.recv()
-        except EOFError:
-            pid = None
+            if allowed:
+                parent_conn.send(True)
+                pid = parent_conn.recv()
+                # TODO: In an extremely unlikely case, the process could have exited and the pid reassigned. The start
+                # initiation time is not accurate enough to compare to create time as start time would also likely
+                # be relatively close. We need the subprocess extract pid+start_time in a race free manner.
+                postmaster = PostmasterProcess.from_pid(pid) if pid else None
+        except (EOFError, OSError):  # pg_ctl_start() died
+            pass
+        finally:
+            parent_conn.close()
+            with _launch_lock:
+                _launching.discard(helper)
+                if _launches_fenced:  # fence_launches() killed the postmaster, if it was started
+                    pid = postmaster = None
+                else:
+                    _last_launched = postmaster
         proc.join()
         if pid is None:
             return
         logger.info('postmaster pid=%s', pid)
-
-        # TODO: In an extremely unlikely case, the process could have exited and the pid reassigned. The start
-        # initiation time is not accurate enough to compare to create time as start time would also likely
-        # be relatively close. We need the subprocess extract pid+start_time in a race free manner.
-        return PostmasterProcess.from_pid(pid)
+        return postmaster

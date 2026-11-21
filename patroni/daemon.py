@@ -336,8 +336,9 @@ class AbstractPatroniDaemon(abc.ABC):
         Allow ``retry_timeout`` seconds for the managed service to stop, plus five seconds for the rest of the exit
         path. If it blocks, for example while reading ``postmaster.pid``, the watchdog thread of
         :func:`faulthandler.dump_traceback_later` terminates the process. It doesn't need the GIL or depend on signal
-    dispositions and masks inherited from the parent. If the watchdog can't be started, all loggers are disabled
-    before :func:`_emergency_shutdown` is called, and the optional wait is skipped.
+        dispositions and masks inherited from the parent. If it can't be started, ``SIGALRM`` is scheduled instead,
+        unless its default action, which terminates the process, was changed. Without either, all loggers are disabled,
+        and :func:`_emergency_shutdown` is told to do only what can't block.
 
         .. note::
             The regular :func:`shutdown` can't be used: the main loop could hold locks that it needs, and
@@ -354,6 +355,12 @@ class AbstractPatroniDaemon(abc.ABC):
             with suppress(Exception):
                 faulthandler.dump_traceback_later(timeout + 5, exit=True, file=_traceback_dump_fd)
                 armed = True
+            if not armed:
+                with suppress(Exception):
+                    if signal.getsignal(signal.SIGALRM) == signal.SIG_DFL:
+                        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+                        signal.setitimer(signal.ITIMER_REAL, timeout + 5)
+                        armed = True
             if not armed:  # nothing would terminate the process if logging blocks
                 with suppress(Exception):  # logging.disable() would take the lock of the logging module
                     for lgr in [logging.root, *logging.Logger.manager.loggerDict.values()]:
@@ -377,13 +384,13 @@ class AbstractPatroniDaemon(abc.ABC):
     def _emergency_shutdown(self, timeout: float) -> None:
         """Define what the daemon should do before :func:`_emergency_exit` terminates the process.
 
-        :param timeout: seconds to wait for the service to stop. Zero skips the optional wait and logging when the
-                        exit watchdog couldn't be armed.
+        :param timeout: seconds, from the call, to wait for the service to stop. Zero means that nothing would
+                        terminate the process if this method blocks, therefore it should only do what can't block.
 
         .. note::
             Called from the :func:`_sigterm_guard` thread while the main loop is still running, therefore it must not
             take locks that the main thread could hold. It should not log before doing anything important either,
-            because logging could block. Loggers are disabled if :func:`_emergency_exit` couldn't start its watchdog.
+            because logging could block. Loggers are disabled if :func:`_emergency_exit` couldn't arm a deadline.
             Does nothing by default.
         """
 

@@ -1,26 +1,71 @@
 import multiprocessing
+import os
+import signal
 import unittest
 
 from unittest.mock import Mock, mock_open, patch
 
 import psutil
 
-from patroni.postgresql.postmaster import PostmasterProcess
+from patroni.postgresql import postmaster
+from patroni.postgresql.postmaster import fence_launches, PostmasterProcess
 
 
-class MockProcess:
-    def __init__(self, target, args):
-        self.target = target
-        self.args = args
+class MockConnection:
+    def __init__(self):
+        self.peer = None
+        self.messages = []
+        self.before_recv = None
 
-    def start(self):
-        self.target(*self.args)
+    def send(self, obj):
+        self.peer.messages.append(obj)
 
-    def join(self):
+    def recv(self):
+        if self.before_recv:
+            before_recv, self.before_recv = self.before_recv, None
+            before_recv()
+        if not self.messages:
+            raise EOFError
+        return self.messages.pop(0)
+
+    def close(self):
         pass
 
 
+def mock_pipe():
+    parent, child = MockConnection(), MockConnection()
+    parent.peer, child.peer = child, parent
+    return parent, child
+
+
+class MockProcess:
+    pid = 2 ** 22 + 1  # not a valid pid, but os.kill() and os.killpg() must be mocked anyway
+
+    def __init__(self, target, args):
+        self.target = target
+        self.args = args
+        self.done = False
+
+    def start(self):
+        # pg_ctl_start() waits for the permission of the parent, therefore it replies only after that
+        self.args[0].peer.before_recv = self.run
+
+    def run(self):
+        if not self.done:
+            self.done = True
+            self.target(*self.args)
+
+    def join(self):
+        self.run()
+
+
 class TestPostmasterProcess(unittest.TestCase):
+
+    def tearDown(self):
+        postmaster._launches_fenced = False
+        postmaster._launching.clear()
+        postmaster._last_launched = None
+
     @patch('psutil.Process.__init__', Mock())
     def test_init(self):
         proc = PostmasterProcess(-123)
@@ -80,17 +125,19 @@ class TestPostmasterProcess(unittest.TestCase):
         self.assertNotEqual(PostmasterProcess.from_pid(123), None)
 
     @patch('psutil.Process.__init__', Mock())
-    @patch('psutil.wait_procs', Mock())
+    @patch('psutil.wait_procs')
     @patch('psutil.Process.suspend')
     @patch('psutil.Process.children')
     @patch('psutil.Process.kill')
-    def test_signal_kill(self, mock_kill, mock_children, mock_suspend):
+    def test_signal_kill(self, mock_kill, mock_children, mock_suspend, mock_wait_procs):
         proc = PostmasterProcess(123)
 
         # all processes successfully stopped
         mock_children.return_value = [Mock()]
         mock_children.return_value[0].kill.side_effect = psutil.NoSuchProcess(123)
         self.assertTrue(proc.signal_kill())
+        self.assertTrue(proc.signal_kill(2))
+        mock_wait_procs.assert_called_with(mock_children.return_value + [proc], 2)
 
         # postmaster has gone before suspend
         mock_suspend.side_effect = psutil.NoSuchProcess(123)
@@ -177,6 +224,7 @@ class TestPostmasterProcess(unittest.TestCase):
     @patch('subprocess.Popen')
     @patch('os.setsid', Mock(), create=True)
     @patch('multiprocessing.Process', MockProcess)
+    @patch('multiprocessing.Pipe', mock_pipe)
     @patch('multiprocessing.get_context', Mock(return_value=multiprocessing), create=True)
     @patch('os.environ', {'PG_MALLOC_ARENA_MAX': ''})
     @patch.object(PostmasterProcess, 'from_pid')
@@ -195,8 +243,44 @@ class TestPostmasterProcess(unittest.TestCase):
         self.assertIsNone(PostmasterProcess.start('true', '/tmp', '/tmp/test.conf', []))
 
         # the child process died without sending anything
-        with patch.object(MockProcess, 'start', Mock()):
+        with patch.object(MockProcess, 'run', Mock()):
             self.assertIsNone(PostmasterProcess.start('true', '/tmp', '/tmp/test.conf', []))
+
+    @patch('os.kill')
+    @patch('os.killpg', create=True)
+    @patch('subprocess.Popen')
+    @patch('os.setsid', Mock(), create=True)
+    @patch('multiprocessing.Process', MockProcess)
+    @patch('multiprocessing.Pipe', mock_pipe)
+    @patch('multiprocessing.get_context', Mock(return_value=multiprocessing), create=True)
+    @patch.object(PostmasterProcess, '_from_pidfile', Mock(return_value=None))
+    @patch.object(PostmasterProcess, 'from_pid')
+    def test_fence_launches(self, mock_frompid, mock_popen, mock_killpg, mock_kill):
+        last = mock_frompid.return_value
+        self.assertEqual(PostmasterProcess.start('true', '/tmp', '/tmp/test.conf', []), last)
+
+        # Patroni exits while pg_ctl_start() starts postgres
+        fenced = []
+
+        def popen(*args, **kwargs):
+            fenced.append(fence_launches())
+            return Mock(pid=123)
+
+        mock_popen.side_effect = popen
+        self.assertIsNone(PostmasterProcess.start('true', '/tmp', '/tmp/test.conf', []))
+        self.assertEqual(fenced, [last])
+        mock_kill.assert_called_once_with(MockProcess.pid, getattr(signal, 'SIGKILL', signal.SIGTERM))
+        if os.name != 'nt':
+            mock_killpg.assert_called_once_with(MockProcess.pid, signal.SIGKILL)
+
+        # postgres isn't started anymore
+        mock_popen.reset_mock()
+        self.assertIsNone(PostmasterProcess.start('true', '/tmp', '/tmp/test.conf', []))
+        mock_popen.assert_not_called()
+        mock_kill.assert_called_once()
+
+        last.is_running.return_value = False
+        self.assertIsNone(fence_launches())
 
     @patch('psutil.Process.__init__', Mock(side_effect=psutil.NoSuchProcess(123)))
     def test_read_postmaster_pidfile(self):

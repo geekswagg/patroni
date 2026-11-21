@@ -560,10 +560,15 @@ class Ha(object):
             self.state_handler.remove_data_directory()
 
     def bootstrap(self) -> str:
+        if self.patroni.received_sigterm:
+            return 'not bootstrapping because Patroni is shutting down'
         # no initialize key and node is allowed to be primary and has 'bootstrap' section in a configuration file
         if self.cluster.is_unlocked() and self.cluster.initialize is None\
                 and not self.patroni.nofailover and 'bootstrap' in self.patroni.config:
             if self.dcs.initialize(create_new=True):  # race for initialization
+                if self.patroni.received_sigterm:  # received while taking the initialize key
+                    self.dcs.cancel_initialization()
+                    return 'not bootstrapping because Patroni is shutting down'
                 self.state_handler.bootstrapping = True
                 with self._async_response:
                     self._async_response.reset()
@@ -677,6 +682,9 @@ class Ha(object):
         data = self.state_handler.controldata()
         logger.info('pg_controldata:\n%s\n', '\n'.join('  {0}: {1}'.format(k, v) for k, v in data.items()))
 
+        if self.patroni.received_sigterm:
+            return 'not starting PostgreSQL because Patroni is shutting down'
+
         # timeout > 0 indicates that we still have the leader lock, and it was just updated
         if timeout\
                 and data.get('Database cluster state') in ('in production', 'in crash recovery',
@@ -704,6 +712,8 @@ class Ha(object):
                     return msg
 
         self.load_cluster_from_dcs()
+        if self.patroni.received_sigterm:
+            return 'not starting PostgreSQL because Patroni is shutting down'
 
         role = PostgresqlRole.REPLICA
         if self.has_lock() and not self.is_standby_cluster():
@@ -2617,7 +2627,13 @@ class Ha(object):
                 return 'Unexpected exception raised, please report it as a BUG'
 
     def shutdown(self) -> None:
-        self._async_executor.cancel()
+        if self._async_executor.cancel() in ('bootstrap', 'bootstrap_standby_leader'):
+            # Nothing was initialized yet, therefore other members can bootstrap the cluster instead.
+            logger.info('Removing the initialize key, because bootstrap was cancelled before it started')
+            try:
+                self.dcs.cancel_initialization()
+            except Exception:
+                logger.exception('Failed to remove the initialize key')
         if self.is_paused():
             logger.info('Leader key is not deleted and Postgresql is not stopped due paused state')
             self.watchdog.disable()

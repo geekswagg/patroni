@@ -16,6 +16,7 @@ import socket
 import sys
 import time
 
+from concurrent.futures import Future, wait
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from ipaddress import ip_address, ip_network, IPv4Network, IPv6Network
 from socketserver import TCPServer, ThreadingMixIn
@@ -1563,6 +1564,7 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
             thread_pool_size = 5
         logger.info('REST API thread_pool_size = %d', thread_pool_size)
         self._executor = PatroniThreadPoolExecutor(max_workers=thread_pool_size + 1, thread_name_prefix='RestAPI')
+        self.__serve_forever_future: Optional['Future[None]'] = None
         self.__ssl_options: Dict[str, Any] = {}
         self.__ssl_serial_number = None
         self.__ssl_not_after: Optional[int] = None
@@ -1846,7 +1848,13 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
 
         reloading_config = self.__listen is not None  # changing config in runtime
         if reloading_config:
-            HTTPServer.shutdown(self)
+            # serve_forever() must have returned or must never start: otherwise it would serve the new socket together
+            # with the one started below, and shutdown() would stop only one of them.
+            future = self.__serve_forever_future
+            if not (future and future.cancel()):
+                HTTPServer.shutdown(self)
+                if future:
+                    wait([future])
             # Rely on TCPServer.server_close() to have all requests terminate before we continue
             self.server_close()
 
@@ -1881,7 +1889,7 @@ class RestApiServer(ThreadingMixIn, HTTPServer):
             self.start()
 
     def start(self) -> None:
-        self._executor.submit(self.serve_forever)
+        self.__serve_forever_future = self._executor.submit(self.serve_forever)
 
     def process_request_thread(self, request: Union[socket.socket, Tuple[bytes, socket.socket]],
                                client_address: Tuple[str, int]) -> None:

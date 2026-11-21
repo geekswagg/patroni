@@ -328,6 +328,29 @@ class TestHa(PostgresInit):
         self.ha.cluster = get_cluster_initialized_with_leader()
         self.assertEqual(self.ha.run_cycle(), 'starting primary after failure')
 
+    def test_no_start_after_sigterm(self):
+        self.p.is_running = false
+        self.p.name = 'leader'
+        self.p.set_role(PostgresqlRole.PRIMARY)
+        self.ha.cluster = get_cluster_initialized_with_leader()
+
+        def controldata():  # SIGTERM is received while running pg_controldata
+            self.ha.patroni.received_sigterm = True
+            return {'Database cluster state': 'in production', 'Database system identifier': SYSID}
+
+        def load_cluster_from_dcs():  # or while loading the cluster
+            self.ha.patroni.received_sigterm = True
+
+        with patch.object(self.ha._async_executor, 'try_run_async') as mock_run:
+            self.p.controldata = controldata
+            self.assertEqual(self.ha.run_cycle(), 'not starting PostgreSQL because Patroni is shutting down')
+
+            self.ha.patroni.received_sigterm = False
+            self.p.controldata = lambda: {'Database cluster state': 'in recovery', 'Database system identifier': SYSID}
+            with patch.object(self.ha, 'load_cluster_from_dcs', Mock(side_effect=load_cluster_from_dcs)):
+                self.assertEqual(self.ha.recover(), 'not starting PostgreSQL because Patroni is shutting down')
+        mock_run.assert_not_called()
+
     @patch.object(Rewind, 'ensure_clean_shutdown', Mock())
     def test_crash_recovery(self):
         self.ha.has_lock = true
@@ -708,6 +731,25 @@ class TestHa(PostgresInit):
     def test_bootstrap_initialize_lock_failed(self):
         self.ha.cluster = get_cluster_not_initialized_without_leader()
         self.assertEqual(self.ha.bootstrap(), 'failed to acquire initialize lock')
+
+    def test_no_bootstrap_after_sigterm(self):
+        self.ha.cluster = get_cluster_not_initialized_without_leader()
+        self.e.initialize = Mock(return_value=True)
+        self.e.cancel_initialization = Mock()
+        self.ha.patroni.received_sigterm = True
+        self.assertEqual(self.ha.bootstrap(), 'not bootstrapping because Patroni is shutting down')
+        self.e.initialize.assert_not_called()
+
+        def initialize(*args, **kwargs):  # SIGTERM is received while taking the initialize key
+            self.ha.patroni.received_sigterm = True
+            return True
+
+        self.ha.patroni.received_sigterm = False
+        self.e.initialize.side_effect = initialize
+        with patch.object(self.ha._async_executor, 'try_run_async') as mock_run:
+            self.assertEqual(self.ha.bootstrap(), 'not bootstrapping because Patroni is shutting down')
+        mock_run.assert_not_called()
+        self.e.cancel_initialization.assert_called_once()
 
     def test_bootstrap_from_local_member(self):
         me = Member(0, 'postgresql0', 28, {'conn_url': 'postgres://replicator:rep-pass@127.0.0.1:5434/postgres',
@@ -2095,6 +2137,21 @@ class TestHa(PostgresInit):
 
         self.ha.is_failover_possible = true
         self.ha.shutdown()
+
+    def test_shutdown_cancelled_bootstrap(self):
+        self.ha.is_paused = true
+        self.e.cancel_initialization = Mock(side_effect=[True, Exception])
+        with patch('patroni.ha.logger.exception') as mock_logger:
+            for action in ('bootstrap', 'bootstrap_standby_leader'):
+                self.ha._async_executor.schedule(action)
+                self.ha.shutdown()
+            mock_logger.assert_called_once_with('Failed to remove the initialize key')
+        self.assertEqual(self.e.cancel_initialization.call_count, 2)
+
+        self.e.cancel_initialization.reset_mock()
+        self.ha._async_executor.schedule('restart')
+        self.ha.shutdown()
+        self.e.cancel_initialization.assert_not_called()
 
     @patch('patroni.postgresql.mpp.AbstractMPPHandler.is_coordinator', Mock(return_value=False))
     def test_shutdown_citus_worker(self):

@@ -679,9 +679,15 @@ class Postgresql(ClusterSite):
                 return checkpoint_lsn, (prev_lsn or checkpoint_lsn)
         return None, None
 
-    def is_running(self) -> Optional[PostmasterProcess]:
+    def is_running(self, read_pidfile: bool = True) -> Optional[PostmasterProcess]:
         """Returns PostmasterProcess if one is running on the data directory or None. If most recently seen process
-        is running updates the cached process based on pid file."""
+        is running updates the cached process based on pid file.
+
+        :param read_pidfile: ``False`` only checks the most recently seen process and doesn't change any state.
+        """
+        if not read_pidfile:
+            postmaster = self._postmaster_proc
+            return postmaster if postmaster and postmaster.is_running() else None
         if self._postmaster_proc:
             if self._postmaster_proc.is_running():
                 return self._postmaster_proc

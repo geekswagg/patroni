@@ -1,5 +1,6 @@
 import unittest
 
+from threading import Event, Thread
 from unittest.mock import Mock, patch
 
 from patroni.async_executor import AsyncExecutor, CriticalTask
@@ -18,10 +19,24 @@ class TestAsyncExecutor(unittest.TestCase):
         self.a.run(Mock(side_effect=Exception()))
 
     def test_cancel(self):
-        self.a.cancel()
+        self.assertIsNone(self.a.cancel())
         self.a.schedule('foo')
-        self.a.cancel()
+        self.assertEqual(self.a.cancel(), 'foo')  # cancelled before it started
         self.a.run(Mock())
+
+        started, release = Event(), Event()
+        self.a._cancellable.cancel.side_effect = release.set
+
+        def task():
+            started.set()
+            release.wait()
+
+        self.a.schedule('bar')
+        thread = Thread(target=self.a.run, args=(task,))
+        thread.start()
+        started.wait()
+        self.assertIsNone(self.a.cancel())  # already started
+        thread.join()
 
 
 class TestCriticalTask(unittest.TestCase):

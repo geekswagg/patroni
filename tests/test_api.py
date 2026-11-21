@@ -5,7 +5,7 @@ import unittest
 
 from http.server import HTTPServer
 from io import BytesIO as IO
-from threading import Thread
+from threading import Event, Thread
 from unittest.mock import Mock, patch, PropertyMock
 
 from patroni import global_config
@@ -872,6 +872,58 @@ class TestRestApiServer(unittest.TestCase):
                     thread.join(5)
                     self.assertFalse(thread.is_alive())  # shutdown() must not wait for serve_forever() forever
                 finally:
+                    srv.server_close()
+
+    def test_reload_before_serve_forever(self):
+        config = {'listen': '127.0.0.1:0', 'auth': 'test:test'}
+        for case in ('queued', 'starting'):
+            with self.subTest(case=case):
+                srv = RestApiServer(MockPatroni(), config)
+                gate, started, returned, done = Event(), Event(), Event(), Event()
+
+                def serve_forever():  # serve_forever() starts while the server is reloaded
+                    started.set()
+                    gate.wait()
+                    RestApiServer.serve_forever(srv)
+                    returned.set()
+
+                def service_actions():  # stops loops left running if the test fails, the process wouldn't exit
+                    if done.is_set():
+                        raise RuntimeError
+
+                srv.service_actions = service_actions
+
+                try:
+                    with patch.object(RestApiServer, 'serve_forever', autospec=True,
+                                      side_effect=RestApiServer.serve_forever) as mock_serve_forever:
+                        if case == 'queued':  # all workers are busy
+                            for _ in range(srv._executor._max_workers):
+                                srv._executor.submit(gate.wait)
+                            srv.start()
+                        else:
+                            with patch.object(srv, 'serve_forever', serve_forever):
+                                srv.start()
+                            started.wait()
+                        srv._received_new_cert = True  # the server is restarted
+                        thread = Thread(target=srv.reload_config, args=(config,), daemon=True)
+                        thread.start()
+                        if case == 'starting':
+                            thread.join(0.2)
+                            self.assertTrue(thread.is_alive())  # waits for serve_forever() to return
+                            gate.set()
+                        thread.join(5)
+                        self.assertFalse(thread.is_alive())
+                        if case == 'starting':
+                            self.assertTrue(returned.is_set())  # it doesn't serve the new socket
+                        gate.set()
+                        thread = Thread(target=srv.shutdown, daemon=True)
+                        thread.start()
+                        thread.join(5)
+                        self.assertFalse(thread.is_alive())
+                        self.assertEqual(mock_serve_forever.call_count, 1 if case == 'queued' else 2)
+                finally:
+                    done.set()
+                    gate.set()
                     srv.server_close()
 
     @patch.object(HTTPServer, '__init__', Mock())

@@ -200,24 +200,30 @@ class AsyncExecutor(object):
             return self.run_async(func, args)
         return 'Failed to run {0}, {1} is already in progress'.format(action, prev)
 
-    def cancel(self) -> None:
+    def cancel(self) -> Optional[str]:
         """Request cancellation of a scheduled async task, if any.
 
         .. note::
             Wait until task is cancelled before returning control to caller.
+
+        :returns: the scheduled action, if it was cancelled before it started.
         """
         with self:
             with self._scheduled_action_lock:
-                if self._scheduled_action is None:
-                    return
-                logger.warning('Cancelling long running task %s', self._scheduled_action)
+                action = self._scheduled_action
+                if action is None:
+                    return None
+                logger.warning('Cancelling long running task %s', action)
             self._is_cancelled = True
+            # set by schedule() and cleared by run() before it starts the task, while holding the same lock
+            not_started = self._finish_event.is_set()
 
         self._cancellable.cancel()
         self._finish_event.wait()
 
         with self:
             self.reset_scheduled_action()
+        return action if not_started else None
 
     def __enter__(self) -> 'AsyncExecutor':
         """Acquire the thread lock when entering the context manager."""

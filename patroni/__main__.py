@@ -276,36 +276,51 @@ class Patroni(AbstractPatroniDaemon, ClusterSite, Tags):
         self.ha.wakeup()
 
     def _emergency_shutdown(self, timeout: float) -> None:
-        """Request fast shutdown of Postgres, unless paused. Kill Postgres if the request fails.
+        """Stop Postgres, unless paused, and make sure that it can't be started by this process anymore.
 
-        :param timeout: maximum seconds to wait after signaling the postmaster. Zero skips the wait and logging.
+        Request fast shutdown, and kill Postgres if the request fails or Postgres doesn't stop within *timeout* seconds.
+        A primary left running after Patroni exits would keep accepting writes after the leader key expires.
+
+        :param timeout: seconds, from the call, to wait for Postgres to stop. Zero kills Postgres right away and skips
+                        reading ``postmaster.pid`` and logging, because they could block, and nothing would terminate
+                        the process then.
 
         .. note::
-            Postgres is signaled before anything is logged, because logging could block.
+            Postgres is signaled before anything is logged, because logging could block. A start that is still in
+            progress is cancelled with :func:`~patroni.postgresql.postmaster.fence_launches`, because Postgres could
+            come up after Patroni exits otherwise.
 
             Unlike :func:`~patroni.ha.Ha.shutdown`, doesn't run callbacks, doesn't wait for synchronous standbys and
             doesn't remove the leader key, which expires after ``ttl`` seconds.
         """
+        from patroni.postgresql.postmaster import fence_launches
+
+        deadline = time.monotonic() + timeout
         if self.ha.is_paused():
             if timeout:
                 logger.info('PostgreSQL is not stopped due to paused state')
             return
-        postmaster = self.postgresql.is_running()
-        if postmaster:
-            stopped = postmaster.signal_stop('fast', self.postgresql.pgcommand('pg_ctl'))
-            if stopped is False:
-                # A primary left running after Patroni exits would keep accepting writes after the leader key expires.
-                killed = postmaster.signal_kill()
-                if timeout:
-                    logger.critical('Could not request fast shutdown, %s PostgreSQL',
-                                    'killed' if killed else 'failed to kill')
-            elif stopped is None and timeout:
-                try:
-                    postmaster.wait(timeout)
-                except psutil.TimeoutExpired:
-                    logger.warning('PostgreSQL has not stopped within %s seconds after fast shutdown request', timeout)
-                else:
-                    logger.info('PostgreSQL has stopped after fast shutdown request')
+        launched = fence_launches()
+        postmaster = self.postgresql.is_running(read_pidfile=False) or launched
+        if not postmaster and timeout:
+            postmaster = self.postgresql.is_running()
+        if not postmaster:
+            return
+        if not timeout:
+            postmaster.signal_kill(0)
+            return
+        stopped = postmaster.signal_stop('fast', self.postgresql.pgcommand('pg_ctl'))
+        if stopped:  # already gone
+            return
+        reason = 'Could not request fast shutdown'
+        if stopped is None:
+            try:
+                postmaster.wait(max(deadline - time.monotonic(), 0))
+                return logger.info('PostgreSQL has stopped after fast shutdown request')
+            except psutil.TimeoutExpired:
+                reason = 'PostgreSQL has not stopped within {0} seconds after fast shutdown request'.format(timeout)
+        killed = postmaster.signal_kill(2)
+        logger.critical('%s, %s PostgreSQL', reason, 'killed' if killed else 'failed to kill')
 
     def _shutdown(self) -> None:
         """Perform shutdown of ``patroni`` daemon process.

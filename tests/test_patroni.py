@@ -10,7 +10,7 @@ import warnings
 
 from http.server import HTTPServer
 from threading import Event, get_ident, Thread
-from unittest.mock import MagicMock, Mock, patch, PropertyMock
+from unittest.mock import call, MagicMock, Mock, patch, PropertyMock
 
 import etcd
 import psutil
@@ -462,69 +462,117 @@ class TestPatroni(unittest.TestCase):
         events = Mock()
         postmaster = MockPostmaster()
         events.signal_stop.return_value = None
+        events.fence_launches.return_value = None
         postmaster.signal_stop = events.signal_stop
         postmaster.signal_kill = events.signal_kill
         postmaster.wait = events.wait
-        self.p.postgresql.is_running = Mock(return_value=postmaster)
+        is_running = self.p.postgresql.is_running = Mock(return_value=postmaster)
         self.p.logger.flush = events.flush
 
         def emergency_exit(armed=True, main_logger=None):
             events.reset_mock()
+            is_running.reset_mock()
             events.dump_traceback_later.side_effect = None if armed else RuntimeError('unable to start watchdog thread')
             with patch('patroni.daemon._traceback_dump_fd', 42), \
                     patch('faulthandler.dump_traceback_later', events.dump_traceback_later), \
+                    patch('signal.getsignal', events.getsignal), patch('signal.setitimer', events.setitimer), \
+                    patch('signal.pthread_sigmask', events.pthread_sigmask), \
+                    patch('patroni.postgresql.postmaster.fence_launches', events.fence_launches), \
                     patch('patroni.daemon.logger', events.daemon_logger), \
                     patch('patroni.__main__.logger', main_logger or events.logger), patch('os._exit', events.exit):
                 self.p._emergency_exit()
             return [name for name, _, _ in events.mock_calls]
 
         # Postgres is signaled before anything is logged, because logging could block
-        self.assertEqual(emergency_exit(), ['dump_traceback_later', 'signal_stop', 'wait', 'logger.info',
-                                            'daemon_logger.critical', 'flush', 'exit'])
+        self.assertEqual(emergency_exit(), ['dump_traceback_later', 'fence_launches', 'signal_stop', 'wait',
+                                            'logger.info', 'daemon_logger.critical', 'flush', 'exit'])
         events.dump_traceback_later.assert_called_once_with(15, exit=True, file=42)
+        is_running.assert_called_once_with(read_pidfile=False)
         events.signal_stop.assert_called_once_with('fast', self.p.postgresql.pgcommand('pg_ctl'))
-        events.wait.assert_called_once_with(10)
+        self.assertAlmostEqual(events.wait.call_args[0][0], 10, delta=1)  # retry_timeout from the start
+        self.assertLessEqual(events.wait.call_args[0][0], 10)
+        events.logger.info.assert_called_once_with('PostgreSQL has stopped after fast shutdown request')
         events.daemon_logger.critical.assert_called_once_with(
             'The main loop did not exit within %s seconds after SIGTERM, terminating the process', 20)
         events.flush.assert_called_once_with(1)
         events.exit.assert_called_once_with(1)
 
+        # Postgres is killed, because a primary would keep accepting writes after the leader key expires
         events.wait.side_effect = psutil.TimeoutExpired(10)
-        self.assertEqual(emergency_exit(), ['dump_traceback_later', 'signal_stop', 'wait', 'logger.warning',
-                                            'daemon_logger.critical', 'flush', 'exit'])
-        events.logger.warning.assert_called_once_with('PostgreSQL has not stopped within %s seconds after fast '
-                                                      'shutdown request', 10)
+        self.assertEqual(emergency_exit(), ['dump_traceback_later', 'fence_launches', 'signal_stop', 'wait',
+                                            'signal_kill', 'logger.critical', 'daemon_logger.critical', 'flush',
+                                            'exit'])
+        events.signal_kill.assert_called_once_with(2)
+        events.logger.critical.assert_called_once_with(
+            '%s, %s PostgreSQL', 'PostgreSQL has not stopped within 10 seconds after fast shutdown request', 'killed')
+        events.wait.side_effect = None
 
         events.signal_stop.return_value = True
-        self.assertEqual(emergency_exit(), ['dump_traceback_later', 'signal_stop', 'daemon_logger.critical',
-                                            'flush', 'exit'])
+        self.assertEqual(emergency_exit(), ['dump_traceback_later', 'fence_launches', 'signal_stop',
+                                            'daemon_logger.critical', 'flush', 'exit'])
 
         events.signal_stop.return_value = False
         events.signal_kill.return_value = True
-        self.assertEqual(emergency_exit(), ['dump_traceback_later', 'signal_stop', 'signal_kill', 'logger.critical',
-                                            'daemon_logger.critical', 'flush', 'exit'])
-        events.logger.critical.assert_called_once_with('Could not request fast shutdown, %s PostgreSQL', 'killed')
+        self.assertEqual(emergency_exit(), ['dump_traceback_later', 'fence_launches', 'signal_stop', 'signal_kill',
+                                            'logger.critical', 'daemon_logger.critical', 'flush', 'exit'])
+        events.logger.critical.assert_called_once_with('%s, %s PostgreSQL', 'Could not request fast shutdown', 'killed')
         events.signal_kill.return_value = False
         emergency_exit()
-        events.logger.critical.assert_called_once_with('Could not request fast shutdown, %s PostgreSQL',
+        events.logger.critical.assert_called_once_with('%s, %s PostgreSQL', 'Could not request fast shutdown',
                                                        'failed to kill')
+        events.signal_stop.return_value = None
 
         with patch('patroni.ha.Ha.is_paused', Mock(return_value=True)):
             self.assertEqual(emergency_exit(), ['dump_traceback_later', 'logger.info', 'daemon_logger.critical',
                                                 'flush', 'exit'])
+        events.logger.info.assert_called_once_with('PostgreSQL is not stopped due to paused state')
+        is_running.assert_not_called()
+
+        # postmaster.pid is read only if the cached postmaster isn't running
+        is_running.side_effect = [None, postmaster]
+        self.assertEqual(emergency_exit(), ['dump_traceback_later', 'fence_launches', 'signal_stop', 'wait',
+                                            'logger.info', 'daemon_logger.critical', 'flush', 'exit'])
+        self.assertEqual(is_running.call_args_list, [call(read_pidfile=False), call()])
+
+        # postgres that is still starting, postmaster.pid might not exist yet
+        is_running.side_effect = None
+        is_running.return_value = None
+        events.fence_launches.return_value = postmaster
+        self.assertEqual(emergency_exit(), ['dump_traceback_later', 'fence_launches', 'signal_stop', 'wait',
+                                            'logger.info', 'daemon_logger.critical', 'flush', 'exit'])
+        is_running.assert_called_once_with(read_pidfile=False)
+
+        events.fence_launches.return_value = None
+        self.assertEqual(emergency_exit(), ['dump_traceback_later', 'fence_launches', 'daemon_logger.critical',
+                                            'flush', 'exit'])
+        self.assertEqual(is_running.call_args_list, [call(read_pidfile=False), call()])
+        is_running.return_value = postmaster
 
         error = Exception()
-        self.p.postgresql.is_running.side_effect = error
+        is_running.side_effect = error
         events.flush.side_effect = Exception
-        self.assertEqual(emergency_exit(), ['dump_traceback_later', 'daemon_logger.critical', 'daemon_logger.error',
-                                            'flush', 'exit'])
+        self.assertEqual(emergency_exit(), ['dump_traceback_later', 'fence_launches', 'daemon_logger.critical',
+                                            'daemon_logger.error', 'flush', 'exit'])
         events.daemon_logger.error.assert_called_once_with('Emergency shutdown failed', exc_info=error)
 
         events.daemon_logger.critical.side_effect = Exception
-        self.assertEqual(emergency_exit(), ['dump_traceback_later', 'daemon_logger.critical', 'exit'])
+        self.assertEqual(emergency_exit(), ['dump_traceback_later', 'fence_launches', 'daemon_logger.critical',
+                                            'exit'])
+        is_running.side_effect = events.flush.side_effect = events.daemon_logger.critical.side_effect = None
 
-        # nothing would terminate the process if logging blocks, therefore all loggers are disabled
-        self.p.postgresql.is_running.side_effect = None
+        # SIGALRM terminates the process if the watchdog thread can't be started
+        events.getsignal.return_value = signal.SIG_DFL
+        self.assertEqual(emergency_exit(armed=False),
+                         ['dump_traceback_later', 'getsignal', 'pthread_sigmask', 'setitimer', 'fence_launches',
+                          'signal_stop', 'wait', 'logger.info', 'daemon_logger.critical', 'flush', 'exit'])
+        events.getsignal.assert_called_once_with(signal.SIGALRM)
+        events.pthread_sigmask.assert_called_once_with(signal.SIG_UNBLOCK, {signal.SIGALRM})
+        events.setitimer.assert_called_once_with(signal.ITIMER_REAL, 15)
+        self.assertAlmostEqual(events.wait.call_args[0][0], 10, delta=1)
+
+        # Nothing terminates the process if SIGALRM is ignored or handled, therefore all loggers are disabled and
+        # Postgres is killed without reading postmaster.pid
+        events.getsignal.return_value = signal.SIG_IGN
         loggers = {lgr: lgr.disabled for lgr in [logging.root, *logging.Logger.manager.loggerDict.values()]
                    if isinstance(lgr, logging.Logger)}
         main_logger = logging.getLogger('patroni.__main__')
@@ -532,11 +580,19 @@ class TestPatroni(unittest.TestCase):
             with patch.object(main_logger, 'disabled', False), \
                     patch.object(logging.Logger, 'callHandlers', events.callHandlers):
                 self.assertEqual(emergency_exit(armed=False, main_logger=main_logger),
-                                 ['dump_traceback_later', 'signal_stop', 'signal_kill', 'exit'])
+                                 ['dump_traceback_later', 'getsignal', 'fence_launches', 'signal_kill', 'exit'])
                 self.assertTrue(main_logger.disabled)
-                events.signal_stop.return_value = None
+                events.signal_kill.assert_called_once_with(0)
+                is_running.assert_called_once_with(read_pidfile=False)
+
+                is_running.return_value = None
                 self.assertEqual(emergency_exit(armed=False, main_logger=main_logger),
-                                 ['dump_traceback_later', 'signal_stop', 'exit'])
+                                 ['dump_traceback_later', 'getsignal', 'fence_launches', 'exit'])
+                is_running.assert_called_once_with(read_pidfile=False)
+
+                with patch('patroni.ha.Ha.is_paused', Mock(return_value=True)):
+                    self.assertEqual(emergency_exit(armed=False, main_logger=main_logger),
+                                     ['dump_traceback_later', 'getsignal', 'exit'])
         finally:
             for lgr, disabled in loggers.items():
                 lgr.disabled = disabled
